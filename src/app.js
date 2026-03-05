@@ -1,0 +1,226 @@
+const fs = require("fs");
+const path = require("path");
+const express = require("express");
+const cors = require("cors");
+const bcrypt = require("bcryptjs");
+const { migrate, query, getOne, getMany, pool } = require("./db/client");
+const { tenantMiddleware } = require("./middleware/tenant");
+const { superAdminRoutes } = require("./modules/superAdmin/routes");
+const { tenantRoutes } = require("./modules/tenant/routes");
+const { usersRoutes } = require("./modules/users/routes");
+const { ticketsRoutes } = require("./modules/tickets/routes");
+const { reportsRoutes } = require("./modules/reports/routes");
+const { contactsRoutes } = require("./modules/contacts/routes");
+const { helpcenterRoutes } = require("./modules/helpcenter/routes");
+const { emailWebhookRoutes } = require("./modules/channels/emailWebhook");
+const { createResendWebhookHandler } = require("./modules/channels/resendInboundWebhook");
+const { whatsappWebhookRoutes } = require("./modules/channels/whatsappWebhook");
+const { settingsRoutes } = require("./modules/settings/routes");
+const { publicRequesterRoutes } = require("./modules/publicRequester/routes");
+const { notificationsRoutes, createNotification, notifyAdmins } = require("./modules/notifications/routes");
+const { pushRoutes } = require("./modules/push/routes");
+const { auditRoutes } = require("./modules/audit/routes");
+const { customFieldsRoutes } = require("./modules/customFields/routes");
+const { cannedResponsesRoutes } = require("./modules/cannedResponses/routes");
+const { ticketTemplatesRoutes } = require("./modules/ticketTemplates/routes");
+const { pickLeastLoadedAgent, computeSla, calcDueDate } = require("./modules/automations/service");
+const { fireWebhooks } = require("./lib/webhooks");
+async function ensureSeedData() {
+  const hasSuperAdmin = await getOne("SELECT id FROM saas.super_admins LIMIT 1");
+  if (!hasSuperAdmin) {
+    const email = (process.env.SUPER_ADMIN_EMAIL || "super@admin.local").toLowerCase();
+    const password = process.env.SUPER_ADMIN_PASSWORD || "ChangeThisPassword123!";
+    const passwordHash = await bcrypt.hash(password, 10);
+    await query(
+      `INSERT INTO saas.super_admins (email, password_hash, name) VALUES ($1, $2, $3)`,
+      [email, passwordHash, "Super Admin"]
+    );
+  }
+}
+
+async function createApp() {
+  await migrate();
+  await ensureSeedData();
+
+  const app = express();
+  app.use(cors());
+
+  // Capture raw body for Resend webhook (must run before express.json)
+  app.use((req, res, next) => {
+    if (req.path === "/api/webhooks/email/resend" && req.method === "POST") {
+      const chunks = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => {
+        req.rawBody = Buffer.concat(chunks);
+        next();
+      });
+    } else {
+      next();
+    }
+  });
+  app.use(express.json({ limit: "8mb" }));
+  app.use(express.urlencoded({ extended: true }));
+
+  app.use("/api", tenantMiddleware);
+  app.use("/api", superAdminRoutes);
+  app.use("/api", tenantRoutes);
+
+  const webDist = path.join(__dirname, "..", "web", "dist");
+  const hasWebDist = fs.existsSync(webDist);
+  if (hasWebDist) {
+    app.use(express.static(webDist, {
+      etag: true,
+      lastModified: true,
+      setHeaders: (res, filePath) => {
+        const normalized = String(filePath || "").replace(/\\/g, "/");
+        if (normalized.includes("/assets/")) {
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          return;
+        }
+        if (normalized.endsWith("/index.html") || normalized.endsWith("index.html")) {
+          res.setHeader("Cache-Control", "no-store");
+          res.setHeader("Pragma", "no-cache");
+          res.setHeader("Expires", "0");
+        }
+      },
+    }));
+  }
+  app.use("/uploads-v2", express.static(process.env.VERCEL === "1" ? "/tmp/uploads-v2" : path.join(__dirname, "..", "uploads")));
+
+  async function logAudit(actorUserId, ticketId, action, details = {}) {
+    await query(
+      `
+        INSERT INTO audit_logs (actor_user_id, ticket_id, action, details)
+        VALUES ($1, $2, $3, $4::jsonb)
+      `,
+      [actorUserId || null, ticketId || null, action, JSON.stringify(details || {})]
+    );
+  }
+
+  async function createInboundTicket({
+    subject,
+    description,
+    channel,
+    requesterContact,
+    requesterName,
+    priority,
+    attachmentUrl,
+  }) {
+    const agent = await pickLeastLoadedAgent();
+    const sla = await computeSla(priority || "Medium");
+    const inserted = await query(
+      `
+        INSERT INTO tickets (
+          subject, description, status, priority, channel, assigned_agent_id, first_response_due_at, resolution_due_at
+        )
+        VALUES ($1, $2, 'New', $3, $4, $5, $6, $7)
+        RETURNING id
+      `,
+      [
+        subject,
+        `${description || ""}\n\nRequester: ${requesterName || requesterContact || "unknown"} (${requesterContact || "n/a"})`,
+        priority || "Medium",
+        channel,
+        agent ? agent.id : null,
+        calcDueDate(sla.first_response_minutes),
+        calcDueDate(sla.resolution_minutes),
+      ]
+    );
+
+    const ticketId = inserted.rows[0].id;
+    await query(
+      `
+        INSERT INTO ticket_messages (ticket_id, source, body, attachment_url, is_internal)
+        VALUES ($1, $2, $3, $4, FALSE)
+      `,
+      [ticketId, channel, description || "", attachmentUrl || ""]
+    );
+    return ticketId;
+  }
+
+  async function appendInboundMessage(ticketId, source, body, attachmentUrl) {
+    await query(
+      `
+        INSERT INTO ticket_messages (ticket_id, source, body, attachment_url, is_internal)
+        VALUES ($1, $2, $3, $4, FALSE)
+      `,
+      [ticketId, source, body || "", attachmentUrl || ""]
+    );
+    await query(`UPDATE tickets SET updated_at = NOW() WHERE id = $1`, [ticketId]);
+    const ticket = await getOne(`SELECT subject FROM tickets WHERE id = $1`, [ticketId]);
+    fireWebhooks("new_message", { ticketId, subject: ticket?.subject || "", bodyPreview: (body || "").slice(0, 200) }).catch(() => {});
+  }
+
+  app.use("/api", usersRoutes({ logAudit }));
+  app.use("/api", ticketsRoutes({ logAudit, createNotification }));
+  app.use("/api", reportsRoutes());
+  app.use("/api", notificationsRoutes());
+  app.use("/api", pushRoutes());
+  app.use("/api", auditRoutes());
+  app.use("/api", customFieldsRoutes());
+  app.use("/api", cannedResponsesRoutes());
+  app.use("/api", ticketTemplatesRoutes());
+  app.use("/api", contactsRoutes());
+  app.use("/api", helpcenterRoutes());
+  app.use("/api", settingsRoutes({ logAudit }));
+  app.use("/api", publicRequesterRoutes({ logAudit, createNotification, notifyAdmins }));
+  app.use("/api", emailWebhookRoutes({ createInboundTicket, appendInboundMessage, logAudit }));
+  app.post(
+    "/api/webhooks/email/resend",
+    createResendWebhookHandler({ createInboundTicket, appendInboundMessage, logAudit })
+  );
+  app.use("/api", whatsappWebhookRoutes({ createInboundTicket, appendInboundMessage, logAudit }));
+
+  app.get("/api/health", (req, res) => {
+    res.json({ status: "ok", version: "v2" });
+  });
+
+  app.get("/", (req, res) => {
+    if (hasWebDist) {
+      res.set("Cache-Control", "no-store");
+      res.set("Pragma", "no-cache");
+      res.set("Expires", "0");
+      res.sendFile(path.join(webDist, "index.html"));
+      return;
+    }
+    res.json({
+      name: "HYDRA-TECH.PRO API",
+      message: "Frontend build is not present. Run web build or use Vite dev server.",
+    });
+  });
+
+  if (hasWebDist) {
+    app.use((req, res, next) => {
+      if (req.path.startsWith("/api/") || req.path.startsWith("/uploads-v2/")) {
+        next();
+        return;
+      }
+      res.set("Cache-Control", "no-store");
+      res.set("Pragma", "no-cache");
+      res.set("Expires", "0");
+      res.sendFile(path.join(webDist, "index.html"));
+    });
+  } else {
+    // Fallback when frontend is not built: serve a page that explains how to fix
+    app.get("*", (req, res, next) => {
+      if (req.path.startsWith("/api/")) return next();
+      res.set("Content-Type", "text/html");
+      res.send(`
+        <!DOCTYPE html>
+        <html>
+          <head><meta charset="utf-8"><title>Setup Required</title></head>
+          <body style="font-family:sans-serif;max-width:560px;margin:60px auto;padding:20px;">
+            <h1>Frontend not built</h1>
+            <p>In Vercel: <strong>Settings → General → Build &amp; Development</strong>, set <strong>Build Command</strong> to:</p>
+            <pre style="background:#eee;padding:12px;border-radius:6px;">npm run build</pre>
+            <p>Then <strong>Redeploy</strong>. Alternatively, build locally: <code>cd web && npm run build</code>, then commit the <code>web/dist</code> folder and push.</p>
+          </body>
+        </html>
+      `);
+    });
+  }
+
+  return app;
+}
+
+module.exports = { createApp };
